@@ -10,8 +10,10 @@ import CallWindow from "@/components/calls/CallWindow";
 import CommunityPage from "@/components/CommunityPage";
 import CallLogPage from "@/components/CallLogPage";
 import StatusPage from "@/components/StatusPage";
+import { formatDemoMoney, getDemoWalletBalance, parseChatPaymentText, sendDemoPayment } from "@/lib/wallet-demo";
+import { EMOJI_CATEGORIES, type EmojiCategory } from "@/lib/emoji-data";
 
-type Message = { id: string; text: string; sender: "me" | "them"; sentAt: string; readAt?: string | null; audioData?: string; audioType?: string; mediaData?: string; mediaType?: string; mediaName?: string; sharedContact?: { name: string; phone: string }; edited?: boolean; forwarded?: boolean; replyTo?: { id: string; text: string; sender: "me" | "them" } };
+type Message = { id: string; text: string; sender: "me" | "them"; sentAt: string; readAt?: string | null; audioData?: string; audioType?: string; mediaData?: string; mediaType?: string; mediaName?: string; sharedContact?: { name: string; phone: string }; payment?: { amount: number; note: string }; edited?: boolean; forwarded?: boolean; replyTo?: { id: string; text: string; sender: "me" | "them" } };
 type ChatTheme = "classic" | "sage" | "ocean" | "sunset" | "lavender" | "rose" | "mint" | "slate" | "amber" | "teal" | "sky" | "pink" | "yellow";
 type PrivacyVisibility = "Everyone" | "My contacts" | "Nobody" | "My contacts except..." | "Only share with...";
 type PrivacyChoiceKey = "lastSeen" | "profilePhoto" | "aboutVisibility" | "linksVisibility" | "groupsVisibility" | "statusVisibility" | "callsVisibility" | "contactsVisibility";
@@ -165,6 +167,14 @@ export default function WhatsApp() {
   const [chatMediaError, setChatMediaError] = useState("");
   const [isAttachmentMenuOpen, setIsAttachmentMenuOpen] = useState(false);
   const [isContactPickerOpen, setIsContactPickerOpen] = useState(false);
+  const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
+  const [isEmojiPickerOpen, setIsEmojiPickerOpen] = useState(false);
+  const [emojiCategory, setEmojiCategory] = useState<EmojiCategory>("Smileys");
+  const [emojiSearch, setEmojiSearch] = useState("");
+  const [paymentAmount, setPaymentAmount] = useState("");
+  const [paymentNote, setPaymentNote] = useState("");
+  const [paymentError, setPaymentError] = useState("");
+  const [paymentBalance, setPaymentBalance] = useState(0);
   const [search, setSearch] = useState("");
   const [practiceWord, setPracticeWord] = useState<string | null>(null);
   const [savedPracticeWords, setSavedPracticeWords] = useState<string[]>([]);
@@ -189,6 +199,7 @@ export default function WhatsApp() {
   const photoInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
   const audioInputRef = useRef<HTMLInputElement>(null);
+  const messageInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     try {
@@ -197,6 +208,7 @@ export default function WhatsApp() {
         const parsed: unknown = JSON.parse(stored);
         if (Array.isArray(parsed)) setChats(parsed.map((chat, index) => ({
           ...chat,
+          messages: Array.isArray(chat.messages) ? chat.messages.map((msg: Message) => ({ ...msg, payment: msg.payment ?? parseChatPaymentText(msg.text) })) : [],
           createdAt: chat.createdAt || new Date(Date.now() - index).toISOString(),
           pinned: Boolean(chat.pinned),
           archived: Boolean(chat.archived),
@@ -302,6 +314,9 @@ export default function WhatsApp() {
   }, []);
 
   const selectedChat = chats.find((chat) => chat.id === selectedChatId);
+  const visibleEmojis = emojiSearch.trim()
+    ? Object.values(EMOJI_CATEGORIES).flat().filter((item) => item.name.toLowerCase().includes(emojiSearch.trim().toLowerCase()) || item.emoji.includes(emojiSearch.trim()))
+    : EMOJI_CATEGORIES[emojiCategory];
   useEffect(() => {
     let alive = true;
     void supabase.auth.getUser().then(({ data, error }) => { if (!alive) return; if (error) setDbStatus(error.message); setCurrentUserId(data.user?.id ?? ""); setAccountPhone(String(data.user?.user_metadata.phone_e164 ?? "")); setProfileName(String(data.user?.user_metadata.display_name ?? "")); setProfileUsername(String(data.user?.user_metadata.username ?? "")); setProfileAbout(String(data.user?.user_metadata.about ?? "")); });
@@ -325,7 +340,7 @@ export default function WhatsApp() {
     const load = async () => {
       const { data, error } = await supabase.from("simple_messages").select("id, sender_id, body, created_at, read_at").eq("conversation_id", dbConversationId).order("created_at", { ascending: true }).limit(200);
       if (error) { if (alive) setDbStatus(error.message); return; } if (!alive) return;
-      const rows = data ?? []; setChats(current => current.map(chat => chat.id === selectedChatId ? { ...chat, messages: rows.map(row => ({ id: row.id, text: row.body, sender: row.sender_id === currentUserId ? "me" as const : "them" as const, sentAt: row.created_at, readAt: row.read_at })) } : chat));
+      const rows = data ?? []; setChats(current => current.map(chat => chat.id === selectedChatId ? { ...chat, messages: rows.map(row => { const payment = parseChatPaymentText(row.body); return { id: row.id, text: payment ? "" : row.body, ...(payment ? { payment } : {}), sender: row.sender_id === currentUserId ? "me" as const : "them" as const, sentAt: row.created_at, readAt: row.read_at }; }) } : chat));
     };
     const channel = supabase.channel(`wa-chat:${dbConversationId}`).on("postgres_changes", { event: "*", schema: "public", table: "simple_messages", filter: `conversation_id=eq.${dbConversationId}` }, () => { void load(); }).subscribe();
     const refreshTimer = window.setInterval(() => { void load(); }, 5000);
@@ -565,13 +580,15 @@ export default function WhatsApp() {
   }
 
   function replyToMessage(msg: Message) {
-    setReplyingTo(msg);
+    setReplyingTo(msg.payment ? { ...msg, text: `${msg.sender === "me" ? "Payment sent" : "Payment received"} · ${formatDemoMoney(msg.payment.amount)}` } : msg);
     setOpenMessageMenuId(null);
     setMessageMenuMoreId(null);
   }
 
   async function copyMessage(msg: Message) {
-    const copyText = msg.text || msg.mediaName || (msg.audioData ? "Voice note" : "Media message");
+    const copyText = msg.payment
+      ? `${msg.sender === "me" ? "Payment sent" : "Payment received"} · ${formatDemoMoney(msg.payment.amount)}${msg.payment.note ? ` · ${msg.payment.note}` : ""}`
+      : msg.text || msg.mediaName || (msg.audioData ? "Voice note" : "Media message");
     try { await navigator.clipboard.writeText(copyText); } catch { /* Clipboard may be unavailable in this browser context. */ }
     setOpenMessageMenuId(null);
   }
@@ -606,6 +623,58 @@ export default function WhatsApp() {
     setMessage("");
     setReplyingTo(null);
     clearChatMedia();
+  }
+
+  function openPaymentModal() {
+    if (!selectedChat || selectedChat.blocked) return;
+    setIsEmojiPickerOpen(false);
+    setPaymentBalance(getDemoWalletBalance());
+    setPaymentAmount("");
+    setPaymentNote("");
+    setPaymentError("");
+    setIsPaymentModalOpen(true);
+  }
+
+  function insertEmoji(emoji: string) {
+    const input = messageInputRef.current;
+    const start = input?.selectionStart ?? message.length;
+    const end = input?.selectionEnd ?? message.length;
+    setMessage(`${message.slice(0, start)}${emoji}${message.slice(end)}`);
+    setIsEmojiPickerOpen(false);
+    setEmojiSearch("");
+    window.requestAnimationFrame(() => {
+      input?.focus();
+      input?.setSelectionRange(start + emoji.length, start + emoji.length);
+    });
+  }
+
+  async function sendChatPayment() {
+    if (!selectedChat || selectedChat.blocked) return;
+    const amount = Math.round(Number(paymentAmount) * 100) / 100;
+    const balance = getDemoWalletBalance();
+    if (!Number.isFinite(amount) || amount <= 0) { setPaymentError("Enter an amount greater than zero."); return; }
+    if (amount > balance) { setPaymentBalance(balance); setPaymentError("There isn’t enough demo balance for this payment."); return; }
+    if (!currentUserId) { router.push(`/login?next=${encodeURIComponent("/")}`); return; }
+    if (selectedChat.phone && !dbConversationId) { setPaymentError("This chat is still connecting. Try again in a moment."); return; }
+
+    const paymentText = `💸 Payment sent · ${formatDemoMoney(amount)}${paymentNote.trim() ? ` · ${paymentNote.trim()}` : ""}`;
+    if (selectedChat.phone && dbConversationId) {
+      const { error } = await supabase.from("simple_messages").insert({ conversation_id: dbConversationId, sender_id: currentUserId, body: paymentText });
+      if (error) { setPaymentError(error.message); return; }
+    }
+
+    const result = sendDemoPayment({ id: selectedChat.id, name: selectedChat.name }, amount, paymentNote);
+    if (!result.ok) { setPaymentError(result.error); setPaymentBalance(getDemoWalletBalance()); return; }
+    if (!selectedChat.phone) {
+      const sentAt = result.transaction.createdAt;
+      setChats((current) => current.map((chat) => chat.id === selectedChat.id
+        ? { ...chat, time: "Now", unreadCount: 0, messages: [...chat.messages, { id: result.transaction.id, text: "", payment: { amount: result.transaction.amount, note: result.transaction.note }, sender: "me", sentAt }] }
+        : chat));
+    }
+    setIsPaymentModalOpen(false);
+    setPaymentAmount("");
+    setPaymentNote("");
+    setDbStatus("");
   }
 
   function clearChatMedia() {
@@ -825,7 +894,7 @@ export default function WhatsApp() {
               return <div className="conversation-entry" key={chat.id}>
                 <button className={`conversation ${selectedChatId === chat.id ? "conversation-active" : ""} ${chat.unreadCount ? "conversation-unread" : ""}`} onClick={() => openChat(chat.id)}>
                   <span className={`person-avatar person-avatar-${index % 6}`}>{getInitials(chat.name)}</span>
-                  <span className="conversation-copy"><span className="conversation-top"><strong>{chat.name}{chat.pinned && <Icon name="pin" size={12}/>}</strong><time>{formatChatTime(chat)}</time></span><span className="conversation-preview">{settings.showPreviews ? lastMessage ? <>{lastMessage.sender === "me" && settings.readReceipts && <span className={`read-check ${lastMessage.readAt ? "message-check-read" : ""}`}>{lastMessage.readAt ? "✓✓ " : "✓ "}</span>}{lastMessage.sharedContact ? `Contact: ${lastMessage.sharedContact.name}` : lastMessage.mediaData ? lastMessage.mediaName || "Media" : lastMessage.audioData ? "Voice note" : lastMessage.text}</> : chat.about || "No messages yet" : "Open chat to view messages"}</span></span>
+                  <span className="conversation-copy"><span className="conversation-top"><strong>{chat.name}{chat.pinned && <Icon name="pin" size={12}/>}</strong><time>{formatChatTime(chat)}</time></span><span className="conversation-preview">{settings.showPreviews ? lastMessage ? <>{lastMessage.sender === "me" && settings.readReceipts && <span className={`read-check ${lastMessage.readAt ? "message-check-read" : ""}`}>{lastMessage.readAt ? "✓✓ " : "✓ "}</span>}{lastMessage.payment ? `Payment sent · ${formatDemoMoney(lastMessage.payment.amount)}` : lastMessage.sharedContact ? `Contact: ${lastMessage.sharedContact.name}` : lastMessage.mediaData ? lastMessage.mediaName || "Media" : lastMessage.audioData ? "Voice note" : lastMessage.text}</> : chat.about || "No messages yet" : "Open chat to view messages"}</span></span>
                   {chat.unreadCount > 0 && <span className="unread-count">{chat.unreadCount > 99 ? "99+" : chat.unreadCount}</span>}
                 </button>
                 <button className="conversation-menu-trigger" aria-label={`Chat options for ${chat.name}`} title="Chat options" onClick={() => setOpenMenuChatId((current) => current === chat.id ? null : chat.id)}><Icon name="more" size={17}/></button>
@@ -841,8 +910,9 @@ export default function WhatsApp() {
             <header className="conversation-header"><button className="mobile-back" onClick={() => setMobileOpenChat(false)} aria-label="Back to contacts"><Icon name="back"/></button><div className="contact-summary"><span className="person-avatar person-avatar-large">{getInitials(selectedChat.name)}</span><span><strong>{selectedChat.name}</strong><small>{selectedChat.phone}</small></span></div><div className="conversation-call-actions"><button className="call-action-button" disabled={selectedChat.blocked} onClick={() => setActiveCall("voice")} aria-label={`Voice call ${selectedChat.name}`} title="Voice call"><Icon name="phone" size={17}/></button><button className="call-action-button" disabled={selectedChat.blocked} onClick={() => setActiveCall("video")} aria-label={`Video call ${selectedChat.name}`} title="Video call"><Icon name="video" size={18}/></button><button className="edit-contact-button" onClick={() => openEditContact(selectedChat.id)}>Edit</button></div></header>
             {dbStatus && <p role="status" className="voice-note-error">{dbStatus}</p>}
             <div className={`chat-canvas chat-theme-${settings.chatTheme}`} onClick={() => { setOpenMessageMenuId(null); setMessageMenuMoreId(null); setMessageInfoId(null); }}><div className="day-divider"><span>Today</span></div><div className="message-stack">
-              {selectedChat.messages.map((msg) => <div key={msg.id} className={`message-row ${msg.sender === "me" ? "message-row-me" : ""}`}><div className={`message-bubble ${msg.sender === "me" ? "message-bubble-me" : "message-bubble-them"}`} tabIndex={0} aria-haspopup="menu" aria-expanded={openMessageMenuId === msg.id} onClick={(event) => { if ((event.target as HTMLElement).closest("button,a,input,textarea,audio,video")) return; event.stopPropagation(); setOpenMessageMenuId((current) => current === msg.id ? null : msg.id); setMessageMenuMoreId(null); setMessageInfoId(null); }} onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setOpenMessageMenuId((current) => current === msg.id ? null : msg.id); } }}> 
+              {selectedChat.messages.map((msg) => <div key={msg.id} className={`message-row ${msg.sender === "me" ? "message-row-me" : ""}`}><div className={`message-bubble ${msg.sender === "me" ? "message-bubble-me" : "message-bubble-them"} ${msg.payment ? "message-bubble-payment" : ""}`} tabIndex={0} aria-haspopup="menu" aria-expanded={openMessageMenuId === msg.id} onClick={(event) => { if ((event.target as HTMLElement).closest("button,a,input,textarea,audio,video")) return; event.stopPropagation(); setOpenMessageMenuId((current) => current === msg.id ? null : msg.id); setMessageMenuMoreId(null); setMessageInfoId(null); }} onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setOpenMessageMenuId((current) => current === msg.id ? null : msg.id); } }}>
                 {msg.forwarded && <small className="message-forwarded-label">Forwarded</small>}{msg.replyTo && <div className="message-reply-quote"><strong>{msg.replyTo.sender === "me" ? "You" : selectedChat.name}</strong><span>{msg.replyTo.text || "Media message"}</span></div>}{msg.audioData && <div className="voice-note-content"><Icon name="mic" size={16}/><audio controls preload="metadata" src={msg.audioData} aria-label="Voice note playback" /></div>}
+                {msg.payment && <article className="wallet-chat-payment-card"><header><span className="wallet-chat-payment-icon"><NavigationIcon name="wallet" size={15}/></span><span className="wallet-chat-payment-title"><strong>{msg.sender === "me" ? "Payment sent" : "Payment received"}</strong><small>WhatsApp Wallet</small></span><span className="wallet-chat-payment-status"><i/>Completed</span></header><strong className="wallet-chat-payment-amount">{formatDemoMoney(msg.payment.amount)}</strong>{msg.payment.note && <div className="wallet-chat-payment-note"><small>NOTE</small><span>{msg.payment.note}</span></div>}<footer><span>Reference <b>{msg.id.slice(-8).toUpperCase()}</b></span><time>{new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }).format(new Date(msg.sentAt))}</time></footer></article>}
                 {msg.sharedContact && <div className="shared-contact-card"><span className="shared-contact-avatar">{getInitials(msg.sharedContact.name)}</span><span><strong>{msg.sharedContact.name}</strong><small>{msg.sharedContact.phone}</small></span></div>}
                 {msg.mediaData && !msg.mediaType?.startsWith("image/") && !msg.mediaType?.startsWith("video/") && !msg.mediaType?.startsWith("audio/") && <a className="shared-document-card" href={msg.mediaData} download={msg.mediaName || "shared-document"}><Icon name="attach" size={19}/><span><strong>{msg.mediaName || "Document"}</strong><small>Download file</small></span></a>}
                 {msg.mediaData && msg.mediaType?.startsWith("image/") && <img className="chat-message-media" src={msg.mediaData} alt={msg.mediaName || "Shared image"} />}
@@ -862,10 +932,11 @@ export default function WhatsApp() {
               <input ref={videoInputRef} className="chat-attachment-input" type="file" accept="video/*" aria-label="Choose a video" onChange={(event) => chooseChatMedia(event.target.files?.[0], "video")} />
               <input ref={audioInputRef} className="chat-attachment-input" type="file" accept="audio/*" aria-label="Choose an audio file" onChange={(event) => chooseChatMedia(event.target.files?.[0], "audio")} />
 
-              {isAttachmentMenuOpen && <div className="chat-attachment-menu" role="menu" aria-label="Add to message">{isContactPickerOpen ? <><div className="chat-attachment-menu-heading"><button type="button" onClick={() => setIsContactPickerOpen(false)}>‹ Back</button><strong>Share a contact</strong></div><div className="chat-contact-picker">{chats.filter((contact) => contact.id !== selectedChatId).map((contact) => <button type="button" key={contact.id} role="menuitem" onClick={() => shareContact(contact)}><span className="shared-contact-avatar">{getInitials(contact.name)}</span><span><strong>{contact.name}</strong><small>{contact.phone}</small></span></button>)}{chats.filter((contact) => contact.id !== selectedChatId).length === 0 && <p>Add another saved contact before sharing one.</p>}</div></> : <><button type="button" role="menuitem" onClick={() => { setIsAttachmentMenuOpen(false); documentInputRef.current?.click(); }}>▤ <span><strong>Documents</strong><small>PDF, Word, spreadsheets, and more</small></span></button><button type="button" role="menuitem" onClick={() => { setIsAttachmentMenuOpen(false); photoInputRef.current?.click(); }}>▧ <span><strong>Photos</strong><small>Choose an image</small></span></button><button type="button" role="menuitem" onClick={() => { setIsAttachmentMenuOpen(false); videoInputRef.current?.click(); }}>▹ <span><strong>Videos</strong><small>Choose a video</small></span></button><button type="button" role="menuitem" onClick={() => { setIsAttachmentMenuOpen(false); audioInputRef.current?.click(); }}>♫ <span><strong>Audio</strong><small>Choose an audio file</small></span></button><button type="button" role="menuitem" onClick={() => setIsContactPickerOpen(true)}>♙ <span><strong>Contacts</strong><small>Share a saved contact</small></span></button></>}</div>}
+
               {chatMediaData && <div className="chat-media-preview">{chatMediaType.startsWith("image/") ? <img src={chatMediaData} alt="Attachment preview"/> : chatMediaType.startsWith("video/") ? <video src={chatMediaData} controls/> : <span className={chatMediaType.startsWith("audio/") ? "chat-media-audio" : "chat-media-document"}><Icon name="attach" size={17}/>{chatMediaName}</span>}<span className="chat-media-name">{chatMediaName}</span><button type="button" className="chat-media-remove" onClick={clearChatMedia} aria-label="Remove attachment">Remove</button></div>}
-              <div className={`composer ${isRecordingVoice ? "composer-recording" : ""}`}>{isRecordingVoice ? <div className="composer-input-shell composer-input-shell-recording"><input aria-label="Type a message" placeholder="Recording voice note…" value={message} disabled onChange={(event) => setMessage(event.target.value)}/></div> : <div className="composer-input-shell"><input aria-label="Type a message" placeholder="Write a message…" value={message} disabled={selectedChat.blocked} onChange={(event) => setMessage(event.target.value)}/></div>}{isRecordingVoice ? <><span className="recording-timer">● {Math.floor(recordingSeconds / 60).toString().padStart(2, "0")}:{(recordingSeconds % 60).toString().padStart(2, "0")}</span><button className="voice-note-cancel" type="button" aria-label="Cancel recording" title="Cancel recording" onClick={() => stopVoiceRecording(true)}><Icon name="close" size={17}/></button><button className="voice-note-button voice-note-recording" type="button" aria-label="Stop and send voice note" title="Stop and send voice note" onClick={() => stopVoiceRecording()}><Icon name="stop" size={17}/></button></> : <><button className="composer-tool" type="button" aria-label="Add attachment" title="Add attachment" aria-expanded={isAttachmentMenuOpen} onClick={() => { setIsAttachmentMenuOpen((current) => !current); setIsContactPickerOpen(false); }}><Icon name="attach" size={18}/></button><button className="voice-note-button" type="button" aria-label="Record voice note" title="Record voice note" onClick={startVoiceRecording}><Icon name="mic" size={18}/></button><button className="send-button" type="submit" aria-label="Send message" title="Send message" disabled={selectedChat.blocked || (!message.trim() && !chatMediaData)}><Icon name="send" size={18}/></button></>}</div>{(voiceNoteError || chatMediaError) && <p className="voice-note-error" role="alert">{voiceNoteError || chatMediaError}</p>}
+              <div className={`composer ${isRecordingVoice ? "composer-recording" : ""}`}>{isRecordingVoice ? <div className="composer-input-shell composer-input-shell-recording"><input aria-label="Type a message" placeholder="Recording voice note…" value={message} disabled onChange={(event) => setMessage(event.target.value)}/></div> : <div className="composer-input-shell"><input ref={messageInputRef} aria-label="Type a message" placeholder="Write a message…" value={message} disabled={selectedChat.blocked} onChange={(event) => setMessage(event.target.value)}/></div>}{isRecordingVoice ? <><span className="recording-timer">● {Math.floor(recordingSeconds / 60).toString().padStart(2, "0")}:{(recordingSeconds % 60).toString().padStart(2, "0")}</span><button className="voice-note-cancel" type="button" aria-label="Cancel recording" title="Cancel recording" onClick={() => stopVoiceRecording(true)}><Icon name="close" size={17}/></button><button className="voice-note-button voice-note-recording" type="button" aria-label="Stop and send voice note" title="Stop and send voice note" onClick={() => stopVoiceRecording()}><Icon name="stop" size={17}/></button></> : <><span className="chat-attachment-anchor"><button className="composer-tool" type="button" aria-label="Add attachment" title="Add attachment" aria-expanded={isAttachmentMenuOpen} onClick={() => { setIsAttachmentMenuOpen((current) => !current); setIsContactPickerOpen(false); setIsEmojiPickerOpen(false); }}><Icon name="attach" size={18}/></button>              {isAttachmentMenuOpen && <div className="chat-attachment-menu" role="menu" aria-label="Add to message">{isContactPickerOpen ? <><div className="chat-attachment-menu-heading"><button type="button" onClick={() => setIsContactPickerOpen(false)}>‹ Back</button><strong>Share a contact</strong></div><div className="chat-contact-picker">{chats.filter((contact) => contact.id !== selectedChatId).map((contact) => <button type="button" key={contact.id} role="menuitem" onClick={() => shareContact(contact)}><span className="shared-contact-avatar">{getInitials(contact.name)}</span><span><strong>{contact.name}</strong><small>{contact.phone}</small></span></button>)}{chats.filter((contact) => contact.id !== selectedChatId).length === 0 && <p>Add another saved contact before sharing one.</p>}</div></> : <><button type="button" role="menuitem" onClick={() => { setIsAttachmentMenuOpen(false); documentInputRef.current?.click(); }}>▤ <span><strong>Documents</strong><small>PDF, Word, spreadsheets, and more</small></span></button><button type="button" role="menuitem" onClick={() => { setIsAttachmentMenuOpen(false); photoInputRef.current?.click(); }}>▧ <span><strong>Photos</strong><small>Choose an image</small></span></button><button type="button" role="menuitem" onClick={() => { setIsAttachmentMenuOpen(false); videoInputRef.current?.click(); }}>▹ <span><strong>Videos</strong><small>Choose a video</small></span></button><button type="button" role="menuitem" onClick={() => { setIsAttachmentMenuOpen(false); audioInputRef.current?.click(); }}>♫ <span><strong>Audio</strong><small>Choose an audio file</small></span></button><button type="button" role="menuitem" onClick={() => setIsContactPickerOpen(true)}>♙ <span><strong>Contacts</strong><small>Share a saved contact</small></span></button></>}</div>}</span><button className="composer-tool wallet-payment-trigger" type="button" aria-label={`Send payment to ${selectedChat.name}`} title={`Pay ${selectedChat.name}`} aria-haspopup="dialog" aria-expanded={isPaymentModalOpen} disabled={selectedChat.blocked} onClick={openPaymentModal}><NavigationIcon name="wallet" size={17}/></button><span className="composer-emoji-wrap"><button className="composer-tool" type="button" aria-label="Insert emoji" title="Insert emoji" disabled={selectedChat.blocked} aria-haspopup="dialog" aria-expanded={isEmojiPickerOpen} onClick={() => { setIsAttachmentMenuOpen(false); setIsEmojiPickerOpen((current) => !current); setEmojiSearch(""); }}><Icon name="smile" size={18}/></button>{isEmojiPickerOpen && <div className="emoji-picker" role="dialog" aria-label="Choose an emoji"><div className="emoji-picker-heading"><strong>Choose an emoji</strong><button type="button" aria-label="Close emoji picker" onClick={() => setIsEmojiPickerOpen(false)}><Icon name="close" size={15}/></button></div><input className="emoji-search" type="search" aria-label="Search emoji" placeholder="Search emoji" autoFocus value={emojiSearch} onChange={(event) => setEmojiSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") event.preventDefault(); if (event.key === "Escape") setIsEmojiPickerOpen(false); }}/>{!emojiSearch.trim() && <div className="emoji-category-tabs">{(Object.keys(EMOJI_CATEGORIES) as EmojiCategory[]).map((category) => <button type="button" key={category} className={emojiCategory === category ? "emoji-category-active" : ""} aria-pressed={emojiCategory === category} onClick={() => setEmojiCategory(category)}>{category}</button>)}</div>}<div className="emoji-grid">{visibleEmojis.map((item) => <button type="button" key={`${item.name}-${item.emoji}`} aria-label={item.name} title={item.name} onMouseDown={(event) => event.preventDefault()} onClick={() => insertEmoji(item.emoji)}>{item.emoji}</button>)}</div>{visibleEmojis.length === 0 && <p className="emoji-empty">No matching emojis.</p>}</div>}</span><button className="voice-note-button" type="button" aria-label="Record voice note" title="Record voice note" onClick={startVoiceRecording}><Icon name="mic" size={18}/></button><button className="send-button" type="submit" aria-label="Send message" title="Send message" disabled={selectedChat.blocked || (!message.trim() && !chatMediaData)}><Icon name="send" size={18}/></button></>}</div>{(voiceNoteError || chatMediaError) && <p className="voice-note-error" role="alert">{voiceNoteError || chatMediaError}</p>}
             </form>
+            {isPaymentModalOpen && <div className="wallet-payment-backdrop" onClick={() => setIsPaymentModalOpen(false)}><section className="wallet-payment-modal" role="dialog" aria-modal="true" aria-labelledby="wallet-payment-title" onClick={(event) => event.stopPropagation()}><header><span className="wallet-payment-icon"><NavigationIcon name="wallet" size={18}/></span><span><small>DEMO PAYMENT</small><h2 id="wallet-payment-title">Pay {selectedChat.name}</h2></span><button type="button" className="wallet-payment-close" onClick={() => setIsPaymentModalOpen(false)} aria-label="Close payment dialog"><Icon name="close" size={17}/></button></header><div className="wallet-payment-recipient"><span className="person-avatar person-avatar-large">{getInitials(selectedChat.name)}</span><span><strong>{selectedChat.name}</strong><small>WhatsApp Wallet</small></span></div><div className="wallet-payment-balance"><span>Available demo balance</span><strong>{formatDemoMoney(paymentBalance)}</strong></div><label className="wallet-payment-field">Amount<input autoFocus type="number" min="0.01" step="0.01" max={paymentBalance} placeholder="0.00" value={paymentAmount} onChange={(event) => setPaymentAmount(event.target.value)}/></label><label className="wallet-payment-field">Note <small>(optional)</small><input type="text" maxLength={70} placeholder="What’s it for?" value={paymentNote} onChange={(event) => setPaymentNote(event.target.value)}/></label>{paymentError && <p className="wallet-payment-error" role="alert">{paymentError}</p>}<p className="wallet-payment-demo-note">Demo payment only. No real money will move.</p><footer><button type="button" className="wallet-payment-cancel" onClick={() => setIsPaymentModalOpen(false)}>Cancel</button><button type="button" className="wallet-payment-submit" disabled={!paymentAmount || selectedChat.blocked} onClick={() => { void sendChatPayment(); }}><NavigationIcon name="send" size={15}/> Send payment</button></footer></section></div>}
           </> : <div className="empty-chat"><span className="empty-spark">✳</span><h2>Start a conversation</h2><p>Choose a contact or add someone new.</p><button className="partner-message" onClick={openAddContact}><Icon name="plus" size={16}/> Add a contact</button></div>}
         </section>
       </> : activeSection === "language" ? <section className="language-section">

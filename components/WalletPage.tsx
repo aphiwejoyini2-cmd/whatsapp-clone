@@ -3,12 +3,12 @@
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import NavigationIcon from "@/components/NavigationIcon";
+import { DEMO_WALLET_KEY as WALLET_KEY } from "@/lib/wallet-demo";
 
 type WalletAccount = { id: string; name: string; balance: number };
 type WalletTransaction = { id: string; fromId: string; toId: string; amount: number; note: string; createdAt: string };
 type WalletState = { accounts: WalletAccount[]; transactions: WalletTransaction[] };
 
-const WALLET_KEY = "lingo:wallet-demo:v1";
 const SETTINGS_KEY = "lingo:settings:v1";
 const CHAT_KEY = "lingo:chats:v1";
 const DEFAULT_ACCOUNTS: WalletAccount[] = [
@@ -23,7 +23,7 @@ function seedWallet(): WalletState {
   try {
     const contacts = JSON.parse(localStorage.getItem(CHAT_KEY) ?? "[]") as { id?: string; name?: string }[];
     for (const contact of contacts) {
-      if (contact.id && contact.name && !accounts.some((account) => account.id === `contact-${contact.id}`)) {
+      if (contact.id && contact.name && !accounts.some((account) => account.id === contact.id || account.id === `contact-${contact.id}`)) {
         accounts.push({ id: `contact-${contact.id}`, name: contact.name, balance: 0 });
       }
     }
